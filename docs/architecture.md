@@ -2,7 +2,10 @@
 
 ## Overview
 
-leaf-edge is a universal firmware runtime for ESP32-S3. It acts as a VM/interpreter: all sensor logic and business logic lives in Leaf AI (cloud); the firmware executes generic JSON programs and returns raw data. No sensor profiles, no hardcoded logic.
+leaf-edge is a universal firmware runtime for ESP32-S3. It acts as a VM/interpreter: all sensor-specific logic, calibration, unit conversion, and application logic is defined and managed in Mycel Studio. The firmware executes generic JSON programs compiled and deployed by Mycel Studio, interacts with hardware through generic drivers, and returns raw data for processing in Mycel Studio.
+
+The firmware has no built-in knowledge of specific sensors or actuators. Hardware access is handled through generic operations, while sensor and actuator definitions, interpretation, and application logic remain configurable in Mycel Studio.
+
 
 ```
 ┌──────────────────────────────────────────────────────┐
@@ -255,7 +258,8 @@ Depends on `IPlatform` and `RuntimeConfig`. Administrative commands that do not 
 |---|---|
 | `system:info` | Returns firmware version, device type, uptime, free heap |
 | `system:reboot` | Reboots the device via `IPlatform::restart()` |
-| `system:configure` | Writes `parameters.pins` into NVS via `RuntimeConfig::setSystemPins()` + `save()`. Used by Leaf AI to push `DeviceModel.systemPins` to the device over MQTT. |
+| `system:configure` | Writes `parameters.pins` into NVS via `RuntimeConfig::setSystemPins()` + `save()`. Used by Mycel Studio to push `DeviceModel.systemPins` to the device over MQTT. |
+
 
 **OTAModule** — `system:update` *(corrected — previously documented here as `ota:update`, which was never the actual registered command)*
 
@@ -630,7 +634,7 @@ Two onboard status LED types are supported. The type is selected at build time v
 | `leaf-edge-node-3` | `-DLED_TYPE_WS2812B` | `WS2812Driver` | Adafruit NeoPixel |
 | `leaf-edge-node-3-factory` | `-DLED_TYPE_WS2812B -DSERIAL_SETUP_JSON=1` | `WS2812Driver` | Adafruit NeoPixel |
 
-**Pin provisioning:** GPIO numbers are NOT hardcoded in firmware. They come from `DeviceModel.systemPins` on Leaf AI, pushed to the device via `system:configure` (MQTT) or `sethardware` (serial). The driver reads pins from NVS at construction time (`config_.getSystemPin(SYSP_WS2812_DATA)` / `SYSP_RGB_R/G/B`). If pins are not yet provisioned (value = -1), all LED operations are no-ops.
+**Pin provisioning:** GPIO numbers are NOT hardcoded in firmware. They come from `DeviceModel.systemPins` in Mycel Studio, pushed to the device via `system:configure` (MQTT) or `sethardware` (serial). The driver reads pins from NVS at construction time (`config_.getSystemPin(SYSP_WS2812_DATA)` / `SYSP_RGB_R/G/B`). If pins are not yet provisioned (value = -1), all LED operations are no-ops.
 
 **`board.h` role:** Defines only the NVS key name constants (`SYSP_WS2812_DATA`, `SYSP_RGB_R/G/B`) and `LED_COUNT`. Concrete GPIO numbers never appear here.
 
@@ -654,33 +658,33 @@ Task boundaries are marked explicitly below — see Concurrency Architecture
 above for why each hop exists.
 
 ```
-Cloud ──[ITransport]──► CommandHandler.processMessage()   [NetTask]
-                               │
-                    registry lookup "runtime:configure"
-                               │
-                    setDispatcher() job posted to engineJobQueue_
-                               │
-             ═══════════ task boundary: NetTask → EngineTask ═══════════
-                               │
-                         RuntimeModule.handleConfigure()   [EngineTask]
-                               │
-                         ExecutionEngine.loadProgram()
-                               │
-                         onProgramLoaded() ──► LeafEdge
-                               │               engineTaskMgr_.addTask(routine, interval)
-                    ┌──────────┘  (every interval_ms or at HH:MM)
-                    ▼
-             ExecutionEngine.executeRoutine()              [EngineTask]
-                    │
-             dispatchOp() ──► IOpDriver.execute()  ──► Hardware
-                    │
-             ExecContext (variables)
-                    │
-             PUBLISH / SEND ──► LeafEdge::requestPublish()
-                    │            (enqueues to netPublishQueue_)
-             ═══════════ task boundary: EngineTask → NetTask ═══════════
-                    │
-                    └──[ITransport]──► Cloud / Leaf AI      [NetTask]
+Mycel Studio ──[ITransport]──► CommandHandler.processMessage()   [NetTask]
+                                      │
+                              registry lookup "runtime:configure"
+                                      │
+                              setDispatcher() job posted to engineJobQueue_
+                                      │
+              ═══════════ task boundary: NetTask → EngineTask ═══════════
+                                      │
+                              RuntimeModule.handleConfigure()   [EngineTask]
+                                      │
+                              ExecutionEngine.loadProgram()
+                                      │
+                              onProgramLoaded() ──► LeafEdge
+                                   │                engineTaskMgr_.addTask(routine, interval)
+                        ┌──────────┘  (every interval_ms or at HH:MM)
+                       ▼
+                 ExecutionEngine.executeRoutine()              [EngineTask]
+                       │
+                 dispatchOp() ──► IOpDriver.execute()  ──► Hardware
+                       │
+                 ExecContext (variables)
+                       │
+                 PUBLISH / SEND ──► LeafEdge::requestPublish()
+                          │            (enqueues to netPublishQueue_)
+              ═══════════ task boundary: EngineTask → NetTask ═══════════
+                          │
+                          └──[ITransport]──► Mycel Studio       [NetTask]
 ```
 
 `system:update` follows the same NetTask → dedicated-task handoff pattern,
@@ -703,17 +707,19 @@ Physical channel  ──[ISetupTransport]──►  SetupHandler.dispatch()
 
 ## Key Design Principles
 
-**1. Firmware has no sensor knowledge.**
-All calibration, unit conversion, and business logic runs server-side in Leaf AI. The firmware publishes raw values.
 
-**2. Programs are fully cloud-managed.**
-A `runtime:configure` command replaces the entire running program. The device is a blank executor.
+**1. Firmware has no sensor knowledge.**
+All sensor-specific interpretation, calibration, unit conversion, and application logic is defined in Mycel Studio. The firmware executes generic operations and publishes raw values.
+
+**2. Programs are managed by Mycel Studio.**
+Mycel Studio compiles and deploys runtime programs through `runtime:configure`. A configuration replaces the entire running program. The device executes the deployed program locally.
 
 **3. Every extension point is a registry.**
 `ExecutionEngine` has a driver registry. `SetupHandler` has a module registry. `CommandHandler` has a command registry. Adding a capability means registering one new object — never editing a dispatcher.
 
 **4. Channels know nothing about commands.**
 `SerialSetupTransport` does not know about `setwifi` or `setmqtt`. `ITransport` does not know what a routine is. Channels read/write bytes; logic lives elsewhere.
+
 
 **5. Drivers own their hardware state.**
 Pin configuration, bus handles, and caching live in the driver, not the engine.
